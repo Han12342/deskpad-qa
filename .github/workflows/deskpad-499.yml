@@ -3,6 +3,12 @@ on:
   push:
     paths: [.github/workflows/deskpad-499.yml]
   workflow_dispatch:
+    inputs:
+      revision:
+        description: Pinned DeskPad revision
+        type: choice
+        default: main-993da4d
+        options: [main-993da4d, v4.9.9]
 permissions: {}
 jobs:
   qa:
@@ -10,6 +16,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 20
     env:
+      REVISION: ${{ inputs.revision || 'main-993da4d' }}
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
@@ -20,15 +27,27 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference=$true
-          git clone -q --depth 1 -b v4.9.9 https://github.com/LukeNcCode/DeskPad.git src
+          $old = '7bd14445789dd4856b9101c49cbcc3c2669af182'
+          $new = '993da4d4ca66a34c5246eb6017218e6b21d6f15f'
+          $expected = if ($env:REVISION -eq 'v4.9.9') { $old } else { $new }
+          git init --quiet src
           Set-Location src
+          git remote add origin https://github.com/LukeNcCode/DeskPad.git
+          git fetch --quiet --no-tags --depth 2 origin $expected
+          git checkout -q --detach FETCH_HEAD
           $head = git rev-parse HEAD
-          if ($head -ne '7bd14445789dd4856b9101c49cbcc3c2669af182') {throw 'Wrong commit'}
+          if ($head -ne $expected) { throw 'Wrong commit' }
+          if ($head -eq $new) {
+            if ((git rev-parse 'HEAD^') -ne $old) { throw 'Unexpected parent' }
+            $files = git diff --name-only $old $head
+            "Updates since v4.9.9: $($files -join ', ')" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            git diff --exit-code $old $head -- crates packaging assets Cargo.lock Cargo.toml
+          }
           "DeskPad v4.9.9 @ $head | $([Environment]::OSVersion.VersionString) | $(rustc -V)" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
           @'
           function Write-Results($title, $lines) {
             $lines | ForEach-Object { Write-Output "$_" }
-            @("### $title",'~~~text') + @($lines | ForEach-Object { "$_" } | Select-Object -Last 90) + @('~~~','') | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            @("### $title",'~~~text') + @($lines | ForEach-Object { "$_" } | Select-Object -Last 155) + @('~~~','') | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
           }
           '@ | Set-Content report.ps1
       - name: Test Spotlight suggestions and calculator without executing commands
@@ -127,7 +146,7 @@ jobs:
           $status = $LASTEXITCODE
           Write-Results 'Upstream tests on unchanged source' $out
           exit $status
-      - name: Test image history, NTFS, Spotlight and Launchpad using synthetic data
+      - name: Exercise clipboard, search, paging, desktop restore and web shortcuts
         if: "!cancelled() && steps.pin.outcome == 'success'"
         working-directory: src
         shell: pwsh
@@ -297,7 +316,117 @@ jobs:
               }
           }
           '@ | Add-Content crates/deskpad/src/launchpad.rs -Encoding utf8NoBOM
+          @'
+
+          #[cfg(test)]
+          mod desktop_qa_vault {
+              use super::*;
+              use std::os::windows::fs::OpenOptionsExt;
+              #[test]
+              fn locked_shortcut_keeps_restore_pending() {
+                  let _com = crate::win32_util::ComGuard::init_sta();
+                  let isolated = std::path::PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join("qa-profile");
+                  assert!(vault_user_dir().starts_with(&isolated));
+                  ensure_vault_dirs();
+                  let desktop = desktop_icons::get_user_desktop_path().expect("runner desktop");
+                  let name = format!("DeskPad-fixture-{}.lnk",std::process::id());
+                  let src = vault_user_dir().join(&name);
+                  assert!(!desktop.join(&name).exists());
+                  assert!(!has_any_entries(&vault_public_dir()));
+                  fs::write(&src, b"synthetic QA shortcut").unwrap();
+                  VaultState {collected:true,auto_collect_new:false}.save();
+                  assert!(VaultState::load().collected);
+                  let hold = fs::OpenOptions::new().read(true).share_mode(0).open(&src).unwrap();
+                  let result = restore_desktop_apps();
+                  let persisted = VaultState::load();
+                  let still_there = src.exists();
+                  let reached_desktop = desktop.join(&name).exists();
+                  println!("Locked item after restore: still in vault={still_there}, on desktop={reached_desktop}, returned collected={}, persisted collected={}",result.collected,persisted.collected);
+                  drop(hold);
+                  let dest = isolated.join("unlocked-control");
+                  let moved = move_matching_entries(&vault_user_dir(),&dest,false,false);
+                  println!("Unlocked control: same shortcut moved={}",dest.join(&name).is_file());
+                  assert!(still_there && !reached_desktop && moved==vec![name],"fixture not locked or control failed");
+                  assert!(result.collected && persisted.collected,"still has shortcuts, reported restored");
+              }
+          }
+          '@ | Add-Content crates/deskpad/src/app_vault.rs -Encoding utf8NoBOM
+          @'
+
+          #[cfg(test)]
+          mod desktop_qa_bookmarks {
+              use super::*;
+              #[test]
+              fn shortcut_encodings() {
+                  let root=std::env::temp_dir().join(format!("qa-bookmarks-{}",std::process::id()));
+                  std::fs::create_dir_all(&root).unwrap();
+                  let icon = root.join("图标.ico");
+                  std::fs::write(&icon, b"only testing selection of the file").unwrap();
+                  let input=format!("[InternetShortcut]\r\nURL=https://example.com/\r\nIconFile={}\r\nIconIndex=0\r\n",icon.display());
+                  let wide:Vec<u8> = std::iter::once(0xfeffu16).chain(input.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+                  let mut results = Vec::new();
+                  for (label,payload) in [("UTF8",input.as_bytes()),("UTF16LE-BOM",&wide[..])] {
+                      let file = root.join(format!("{label}.url"));
+                      std::fs::write(&file,payload).unwrap();
+                      let src=resolve_pinned_icon_source(&file,None,None);
+                      let selected=matches!(src,IconSource::FileIndex(ref path,0) if path==&icon);
+                      let parsed = inspect_url(&file).1.is_some();
+                      println!("Bookmark encoding={label}, custom_icon={selected}, parsed_url={parsed}");
+                      results.push((selected,parsed));
+                  }
+                  assert_eq!(results,[(true,true),(true,true)]);
+              }
+          }
+          '@ | Add-Content crates/deskpad/src/shortcuts.rs -Encoding utf8NoBOM
+          @'
+
+          #[cfg(test)]
+          mod desktop_qa_pins {
+              use super::*;
+              #[test]
+              fn independent_webapps_survive_taskbar_clone() {
+                  let _com = crate::win32_util::ComGuard::init_sta();
+                  let root=std::env::temp_dir().join(format!("qa-pins-{}",std::process::id()));
+                  let bin = root.join(r"Google\Chrome\Application");
+                  let pins = root.join("pins");
+                  std::fs::create_dir_all(&bin).unwrap();
+                  std::fs::create_dir_all(&pins).unwrap();
+                  let host=bin.join("chrome_proxy.exe");
+                  std::fs::write(&host,b"dummy file, never launched").unwrap();
+                  let mut apps = Vec::new();
+                  for (name,id) in [("Calendar","a"),("Notes","b")] {
+                      let original=root.join(format!("{name}.lnk"));
+                      unsafe {
+                          let link:IShellLinkW=CoCreateInstance(&ShellLink,None,CLSCTX_INPROC_SERVER).unwrap();
+                          link.SetPath(&windows::core::HSTRING::from(host.as_os_str())).unwrap();
+                          let args=format!("--profile-directory=Default --app-id={}",id.repeat(32));
+                          link.SetArguments(&windows::core::HSTRING::from(args.as_str())).unwrap();
+                          let file:IPersistFile=link.cast().unwrap();
+                          file.Save(&windows::core::HSTRING::from(original.as_os_str()),true).unwrap();
+                      }
+                      let item=clone_shortcut_file_to_pinned(&original,None,None,&pins).expect("clone lnk");
+                      assert!(crate::shortcuts::is_browser_proxy_exe(item.target_exe.as_deref()));
+                      assert!(item.aumid.is_none());
+                      apps.push(item);
+                  }
+                  assert_ne!(apps[0].match_key,apps[1].match_key);
+                  assert_ne!(apps[0].launch_path,apps[1].launch_path);
+                  let mut out=Vec::new();
+                  for a in &apps {push_unique_cloned_item(&mut out,a.clone());}
+                  let mut control=Vec::new();
+                  for (i,a) in apps.iter().enumerate() {
+                      let mut a=a.clone();a.aumid=Some(format!("chrome._crx_{}",i));
+                      push_unique_cloned_item(&mut control,a);
+                  }
+                  println!("Two web app links with separate ids: no AUMID kept={}, distinct AUMID control kept={}",out.len(),control.len());
+                  assert_eq!(control.len(),2);
+                  assert_eq!(out.len(),2);
+              }
+          }
+          '@ | Add-Content crates/deskpad/src/dock_config.rs -Encoding utf8NoBOM
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'qa-profile'
+          [void][IO.Directory]::CreateDirectory($env:LOCALAPPDATA)
           $out = cargo test --locked -p deskpad --bin deskpad desktop_qa_ -- --nocapture --test-threads=1 2>&1
           $status = $LASTEXITCODE
-          Write-Results 'Images, PDF filter, Spotlight and Launchpad' $out
+          Write-Results 'Clipboard, search, paging, restore and web apps' $out
           exit $status
