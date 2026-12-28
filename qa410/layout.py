@@ -1,6 +1,8 @@
 """Compile private in-module test cases, use live Windows rendering objects and synthetic input only."""
 import os,sys,subprocess as sp,tempfile,glob
 from pathlib import Path
+sys.stdout.reconfigure(encoding="utf-8",errors="backslashreplace")
+sys.stderr.reconfigure(encoding="utf-8",errors="backslashreplace")
 if (sys.platform!='win32' or os.getenv('RUNNER_ENVIRONMENT')!='github-hosted' or os.getenv('GITHUB_REPOSITORY')!='Han12342/deskpad-qa'):
     raise SystemExit('Use only on a clean GitHub-hosted Windows QA runner')
 pin='c909a6d22ecc245cacac0ba032aa12b116bd2704'
@@ -446,4 +448,4 @@ with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
     f.write('Success means the probes ran. Negative gaps, clipped items and counts give the observed behavior.\n\n')
     f.writelines('- '+line+'\n' for line in outlines)
 if result.returncode:sys.exit(result.returncode)
-if len(outlines)<30:raise RuntimeError('measurements missing')
+if len(outlines)<70 or '11 passed' not in result.stdout:raise RuntimeError('measurements missing')
