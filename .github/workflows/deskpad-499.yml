@@ -97,6 +97,22 @@ jobs:
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $line -Encoding utf8
           if (-not $literal) { throw 'Missing test fixture' }
           if ($found -and -not $normal) { throw 'The existence check misses a real file.' }
+      - name: Link against the real USER32 export missing from the stock MSVC import library
+        if: "!cancelled() && steps.pin.outcome == 'success'"
+        working-directory: src
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $locator = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $lib = & $locator -latest -products '*' -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe' | Select-Object -First 1
+          if (!$lib) { throw 'MSVC librarian missing' }
+          $def = Join-Path $env:RUNNER_TEMP 'deskpad-user32.def'
+          $out = Join-Path $env:RUNNER_TEMP 'deskpad-user32.lib'
+          @('LIBRARY USER32.dll','EXPORTS','  SetWindowCompositionAttribute') | Set-Content -LiteralPath $def -Encoding ascii
+          & $lib /nologo /machine:x64 "/def:$def" "/out:$out"
+          "RUSTFLAGS=-C link-arg=$out" | Add-Content -LiteralPath $env:GITHUB_ENV
+          'MSVC import library for the real USER32 SetWindowCompositionAttribute export. No implementation was stubbed.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          git diff --exit-code -- crates
       - name: Run original tests on the unchanged checkout
         if: "!cancelled() && steps.pin.outcome == 'success'"
         working-directory: src
@@ -107,11 +123,11 @@ jobs:
           cargo test --locked -p deskpad --bin deskpad --no-run
           if ($LASTEXITCODE -ne 0) { throw 'Upstream build failed' }
           cargo test --quiet --locked -p deskpad --bin deskpad -- --list
-          $out = cargo test --quiet --locked -p deskpad --bin deskpad -- search::tests:: ntfs_index::tests:: clipboard_history::tests:: --test-threads=1 2>&1
+          $out = cargo test --quiet --locked -p deskpad --bin deskpad -- --test-threads=1 2>&1
           $status = $LASTEXITCODE
           Write-Results 'Upstream tests on unchanged source' $out
           exit $status
-      - name: Test clipboard image history and NTFS suffixes using synthetic data
+      - name: Test image history, NTFS, Spotlight and Launchpad using synthetic data
         if: "!cancelled() && steps.pin.outcome == 'success'"
         working-directory: src
         shell: pwsh
@@ -175,7 +191,113 @@ jobs:
           }
           '@ | Add-Content crates/deskpad/src/ntfs_index.rs -Encoding utf8NoBOM
           $PSNativeCommandUseErrorActionPreference=$false
+          @'
+
+          #[cfg(test)]
+          pub(crate) fn qa_app(name: &str) -> crate::shortcuts::AppShortcut {
+              use crate::app_catalog::{AffinityRank,AppCategory};
+              use crate::shortcuts::{AppShortcut, IconSource, LaunchTarget};
+              let path = std::env::temp_dir().join(format!("{name}.qa"));
+              AppShortcut { id:name.to_string(),name:name.to_string(),target:LaunchTarget::File(path.clone()),
+                  icon_source:IconSource::ShortcutFile(path),in_main_grid:true,
+                  affinity:AffinityRank { category:AppCategory::Other,sub_rank:0 },
+                  search:crate::search::SearchIndex::build_with_aliases(name,&[]) }
+          }
+          '@ | Add-Content crates/deskpad/src/main.rs -Encoding utf8NoBOM
+          @'
+
+          #[cfg(test)]
+          impl FileIndexManager {
+              pub(crate) fn qa_mark_ready(&self) {
+                  self.status.store(IndexStatus::Ready as u8, Ordering::Release);
+              }
+          }
+          '@ | Add-Content crates/deskpad/src/ntfs_index.rs -Encoding utf8NoBOM
+          @'
+
+          #[cfg(test)]
+          mod desktop_qa_spotlight {
+              use super::*;
+              #[test]
+              fn app_versus_partial_system_command() {
+                  let _com = crate::win32_util::ComGuard::init_sta();
+                  let gpu = SharedGpuContext::new().expect("D3D init");
+                  let bar = SpotlightBar::create(&gpu, HWND::default(), false).expect("Spotlight init");
+                  let mut s = bar.inner.borrow_mut();
+                  let mut conflicts=Vec::new();
+                  for (q,app) in [("powerpoint","PowerPoint"),("g","Git"),("re","Reader"),("power","PowerPoint")] {
+                      s.catalog = vec![crate::qa_app(app)];
+                      s.loaded_icons.insert(app_icon_key(app));
+                      s.query = q.into();
+                      s.on_query_edited();
+                      let pos = s.entries.iter().position(|e| matches!(e,SpotlightEntry::App{..})).expect("missing matching app");
+                      let selected = &s.entries[s.selected];
+                      println!("q={q} app={app} app_row={} selected_row={} selected={selected:?}",pos+1,s.selected+1);
+                      if matches!(selected,SpotlightEntry::Command{id:SpotlightCommandId::Shutdown | SpotlightCommandId::Restart, ..}) {conflicts.push(q);}
+                  }
+                  assert!(s.pending_commands.lock().unwrap().is_empty());
+                  assert!(conflicts.is_empty(),"unsafe first choice: {conflicts:?}");
+              }
+              #[test]
+              fn replacing_file_search_with_math_clears_old_hits() {
+                  let _com = crate::win32_util::ComGuard::init_sta();
+                  let gpu = SharedGpuContext::new().expect("D3D init");
+                  let bar = SpotlightBar::create(&gpu, HWND::default(), false).expect("Spotlight init");
+                  let mut s = bar.inner.borrow_mut();
+                  s.open = true;
+                  s.index_mgr.qa_mark_ready();
+                  s.query = "report".into();
+                  s.file_hits = vec![FileHit {name:"report.pdf".to_string(),path:std::env::temp_dir().join("report.pdf"),parent:"sample".to_string(),is_folder:false}];
+                  s.rebuild_entries();
+                  assert!(s.entries.iter().any(|e|matches!(e,SpotlightEntry::File{..})));
+                  s.query = "2+2".into();
+                  s.on_query_edited();
+                  s.trigger_file_query();
+                  let files: Vec<_> = s.entries.iter().filter_map(|e|if let SpotlightEntry::File{hit}=e {Some(hit.name.clone())} else {None}).collect();
+                  println!("report -> 2+2: old files={files:?}, first={:?}",s.entries.first());
+                  assert!(matches!(s.entries.first(),Some(SpotlightEntry::Calc(_))));
+                  assert!(files.is_empty(),"stale file results");
+              }
+          }
+          '@ | Add-Content crates/deskpad/src/spotlight.rs -Encoding utf8NoBOM
+          @'
+
+          #[cfg(test)]
+          mod desktop_qa_pages {
+              use super::*;
+              #[test]
+              fn next_page_keeps_keyboard_target_visible() {
+                  let _com = crate::win32_util::ComGuard::init_sta();
+                  let cfg = DockConfig { enabled:false, hide_native_taskbar:false, top_bar_enabled:false,
+                      win_key_launchpad:false, spotlight_hotkey_enabled:false, clipboard_enabled:false,
+                      screenshot_hotkey:crate::dock_config::HotkeySpec::disabled(),
+                      clipboard_hotkey:crate::dock_config::HotkeySpec::disabled(),
+                      auto_update_enabled:false, ..DockConfig::default() };
+                  let app = LaunchpadApp::create_for_test(cfg,true).expect("test window");
+                  let mut a = app.inner.borrow_mut();
+                  let per = a.compute_layout().per_page;
+                  for n in 0..(per+3) {
+                      let item = crate::qa_app(&format!("Example{n:04}"));
+                      a.icon_cache.insert(item.id.clone(),icon_loader::make_fallback_icon(64));
+                      a.items.push(item);
+                  }
+                  a.query="Example".into();
+                  a.rebuild_filter();
+                  assert_eq!(a.filtered_indices.len(),per+3);
+                  assert_eq!(a.selected_idx,Some(0));
+                  a.on_key_down(VK_NEXT);
+                  assert_eq!(a.current_page,1);
+                  let via_key = a.selected_idx;
+                  a.on_key_down(VK_PRIOR);
+                  a.on_mouse_wheel(-120,false);
+                  assert_eq!(a.current_page,1);
+                  let via_wheel = a.selected_idx;
+                  println!("Second page starts at position {}. Selection after PgDn={via_key:?}, after wheel={via_wheel:?} (zero based)",per);
+                  assert!(via_key.is_none_or(|n| n>=per) && via_wheel.is_none_or(|n| n>=per),"selection still points to first page");
+              }
+          }
+          '@ | Add-Content crates/deskpad/src/launchpad.rs -Encoding utf8NoBOM
           $out = cargo test --locked -p deskpad --bin deskpad desktop_qa_ -- --nocapture --test-threads=1 2>&1
           $status = $LASTEXITCODE
-          Write-Results 'Images and PDF filter' $out
+          Write-Results 'Images, PDF filter, Spotlight and Launchpad' $out
           exit $status
