@@ -7,7 +7,7 @@ on:
       revision:
         description: Pinned DeskPad revision
         type: choice
-        default: main-993da4d
+        default: v4.9.9
         options: [main-993da4d, v4.9.9]
 permissions: {}
 jobs:
@@ -16,7 +16,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 20
     env:
-      REVISION: ${{ inputs.revision || 'main-993da4d' }}
+      REVISION: ${{ inputs.revision || 'v4.9.9' }}
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
@@ -430,3 +430,108 @@ jobs:
           $status = $LASTEXITCODE
           Write-Results 'Clipboard, search, paging, restore and web apps' $out
           exit $status
+  package:
+    name: Official 4.9.9 installer / ${{ matrix.path_case }}
+    if: github.event.repository.visibility == 'public'
+    runs-on: windows-2025
+    timeout-minutes: 9
+    strategy:
+      fail-fast: false
+      matrix:
+        path_case: [normal, brackets]
+    env:
+      FOLDER_CASE: ${{ matrix.path_case }}
+    steps:
+      - name: Check the published GitHub release
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/LukeNcCode/DeskPad/releases/download/v4.9.9/DeskPad-Setup-4.9.9.exe'
+          $expected = 'c060de2ee5dd987b320843338dbaffe89999b200ae06df4347c537f91ee112aa'
+          $setup = Join-Path $env:RUNNER_TEMP 'DeskPad-Setup-4.9.9.exe'
+          Invoke-WebRequest -Uri $url -OutFile $setup -MaximumRetryCount 2 -TimeoutSec 75
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) {throw 'Release digest mismatch'}
+          "### DeskPad 4.9.9 installer ($env:FOLDER_CASE)" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          "- Published SHA-256 matches. $([Environment]::OSVersion.VersionString)" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - name: Install without system integration, check startup, IPC and uninstall restoration
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Write-Finding([string]$Message) {
+            Write-Output $Message
+            "- $Message" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          }
+          function Start-DeskPadProcess([string]$File, [string[]]$Options) {
+            $psi = [Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $File
+            $psi.WorkingDirectory = [IO.Path]::GetDirectoryName($File)
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.WindowStyle = 'Hidden'
+            foreach ($arg in $Options) { $psi.ArgumentList.Add($arg) }
+            return [Diagnostics.Process]::Start($psi)
+          }
+          function Test-ProcessExit([Diagnostics.Process]$Proc,[int]$Seconds,[string]$Phase) {
+            if (!$Proc.WaitForExit(1000*$Seconds)) {throw "$Phase timed out"}
+            if ($Proc.ExitCode -ne 0) {throw "$Phase exited with $($Proc.ExitCode)"}
+          }
+          $name = if ($env:FOLDER_CASE -eq 'brackets') { 'DeskPad[1]' } else { 'DeskPadQA' }
+          $dir = Join-Path $env:GITHUB_WORKSPACE $name
+          $setup = Join-Path $env:RUNNER_TEMP 'DeskPad-Setup-4.9.9.exe'
+          $exe = Join-Path $dir 'deskpad.exe'
+          $data = Join-Path $env:LOCALAPPDATA 'DeskPad'
+          $logs = Join-Path $data 'Logs'
+          $desk = [Environment]::GetFolderPath('DesktopDirectory')
+          if ((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $data) -or (Get-Process deskpad -ErrorAction SilentlyContinue)) { throw 'Expected a clean VM' }
+          if (!$desk) {throw 'No desktop directory'}
+          [void][IO.Directory]::CreateDirectory($data)
+          $cfg = @{hide_native_taskbar=$false; win_key_launchpad=$false; auto_update_enabled=$false; clipboard_enabled=$false; spotlight_hotkey_enabled=$false}
+          $cfg | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $data 'dock_config.json') -Encoding utf8NoBOM
+          $options = @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/MERGETASKS=!contextmenu,!autostart',"/DIR=$dir")
+          $install = Start-DeskPadProcess $setup $options
+          Test-ProcessExit $install 90 'installer'
+          if (![IO.File]::Exists($exe)) { throw 'Executable not found at requested path' }
+          $uninstallers = [IO.Directory]::GetFiles($dir,'unins*.exe')
+          if ($uninstallers.Count -ne 1) { throw 'Missing uninstaller' }
+          Write-Finding "Installation succeeded in $name. File existence with default Test-Path is $(Test-Path $exe) and literal is $(Test-Path -LiteralPath $exe)."
+          for ($cycle=1; $cycle -le 3; $cycle++) {
+            if ($cycle -gt 1) { $started = Start-DeskPadProcess $exe @('--silent') }
+            Start-Sleep -Seconds 5
+            $active = @(Get-Process -Name 'deskpad' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+            if ($active.Count -ne 1) {throw "Expected one resident process (cycle $cycle), found $($active.Count)"}
+            $daemon = $active[0]
+            $show = Start-DeskPadProcess $exe @('--show')
+            Test-ProcessExit $show 15 'show request'
+            Start-Sleep -Milliseconds 1500
+            $active = @(Get-Process -Name 'deskpad' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+            if ($daemon.HasExited -or $active.Count -ne 1) { throw 'Resident exited early or second instance remained' }
+            $quit = Start-DeskPadProcess $exe @('--quit')
+            Test-ProcessExit $quit 15 'quit request'
+            Test-ProcessExit $daemon 25 'resident'
+            Write-Finding "Cycle $cycle passed. Started, accepted show request without duplicate process and exited with code 0."
+          }
+          $runtime = Get-Content -Raw -LiteralPath (Join-Path $logs 'deskpad.log')
+          $starts = [regex]::Matches($runtime,'LaunchpadApp initialized cleanly').Count
+          $exits = [regex]::Matches($runtime,'DeskPad exited cleanly').Count
+          $crash = Test-Path -LiteralPath (Join-Path $logs 'crash.log')
+          Write-Finding "Runtime log recorded $starts initializations, $exits clean exits, crash log present=$crash."
+          $vault = Join-Path $data 'Vault\user'
+          [void][IO.Directory]::CreateDirectory($vault)
+          $fixture = 'DeskPad-QA-' + [guid]::NewGuid().ToString('N') + '.url'
+          $from = Join-Path $vault $fixture
+          $to = Join-Path $desk $fixture
+          $payload = "[InternetShortcut]" + [Environment]::NewLine + 'URL=https://example.invalid/'
+          [IO.File]::WriteAllText($from,$payload)
+          @{collected=$true;auto_collect_new=$false} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $data 'vault_state.json') -Encoding utf8NoBOM
+          if ([IO.File]::Exists($to) -or ![IO.File]::Exists($from)) {throw 'Invalid synthetic shortcut setup'}
+          $remove = Start-DeskPadProcess $uninstallers[0] @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART')
+          Test-ProcessExit $remove 90 'uninstaller'
+          for ($i=0; $i -lt 40 -and [IO.File]::Exists($exe); $i++) {Start-Sleep -Milliseconds 500}
+          $exeGone = ![IO.File]::Exists($exe)
+          $inVault = [IO.File]::Exists($from)
+          $onDesktop = [IO.File]::Exists($to)
+          $intact = $onDesktop -and [IO.File]::ReadAllText($to) -ceq $payload
+          Write-Finding "Uninstaller exited 0. Program removed=$exeGone. Shortcut on desktop=$onDesktop, contents intact=$intact, still in vault=$inVault."
+          if (!$exeGone -or $inVault -or !$intact) {throw 'Uninstall failed to restore the fixture cleanly'}
+          if ($starts -ne 3 -or $exits -ne 3 -or $crash) {throw 'Unexpected runtime log'}
