@@ -474,6 +474,54 @@ use super::*;
     }
     app.inner.borrow_mut().finish_close();
 }
+
+#[test] fn monitor_reflow(){
+    let _sta=crate::win32_util::ComGuard::init_sta();
+    for menu_open in [false,true]{
+        let app=LaunchpadApp::create_for_test(crate::profile_qa(),true).unwrap();
+        let report=|a:&LaunchpadAppInner,stage:&str|{
+            let l=a.compute_layout();
+            let start=a.current_page*l.per_page;
+            let last=(start+l.per_page).min(a.filtered_indices.len());
+            let shown=a.filtered_indices[start..last].iter().filter(|&&i|a.renderer.get_icon(&a.items[i].id).is_some()).count();
+            let sel=a.selected_idx.unwrap_or(99999);
+            let selected_visible=(start..last).contains(&sel);
+            let menu=a.menu.as_ref().map(|m|(m.x.round() as i32,(m.x+m.width).round() as i32,m.x>=a.renderer.width_dip()));
+            println!("QA resize menu_open={menu_open} {stage} width={:.1} per={} page1={} range1={}-{} selected1={} selected_visible={selected_visible} cached={shown} pending={} menu_left_right_off={menu:?}",a.renderer.width_dip(),l.per_page,a.current_page+1,start+1,last,sel+1,a.loading_search_icon_ids.len());
+        };
+        {
+            let mut a=app.inner.borrow_mut();
+            a.renderer.resize(2560,1600,144.).unwrap();
+            a.items=(0..140).map(|i|{let mut t=crate::qa_app(&format!("SwapX{i:04}"));t.in_main_grid=false;t}).collect();
+            a.main_grid_count=0;a.dirty_shortcuts=false;a.query="SwapX".into();
+            a.rebuild_filter();a.snap_visual_slots();
+            a.on_key_down(VK_END);
+            let page=a.current_page as f32;a.page_offset.snap(page);a.snap_visual_slots();
+            if menu_open{
+                let l=a.compute_layout();
+                a.open_settings_menu(l.btn_settings.right-266.,l.btn_settings.bottom+8.);
+            }
+            let t=Instant::now();
+            while !a.loading_search_icon_ids.is_empty() && t.elapsed()<Duration::from_secs(5){
+                a.consume_async_search_icons();std::thread::sleep(Duration::from_millis(10));
+            }
+            a.state=VisibilityState::Open;
+            report(&a,"before");
+        }
+        unsafe{let _=overlay_wnd_proc(app.overlay_hwnd,WM_DISPLAYCHANGE,WPARAM(32),LPARAM(0));}
+        let mut a=app.inner.borrow_mut();
+        a.consume_async_search_icons();
+        report(&a,"after");
+        if menu_open{a.on_mouse_wheel(-120,false);report(&a,"after_wheel");a.on_key_down(VK_ESCAPE);}
+        a.ensure_visible_icons_loaded();
+        report(&a,"forced_prefetch_control");
+        a.state=VisibilityState::Hidden;
+        let t=Instant::now();
+        while !a.loading_search_icon_ids.is_empty() && t.elapsed()<Duration::from_secs(4){
+            a.consume_async_search_icons();std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
 }
 ''')
 append('spotlight',r'''
@@ -535,4 +583,4 @@ with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
     f.write('Success means the probes ran. Negative gaps, clipped items and counts give the observed behavior.\n\n')
     f.writelines('- '+line+'\n' for line in outlines)
 if result.returncode:sys.exit(result.returncode)
-if len(outlines)<70 or '12 passed' not in result.stdout:raise RuntimeError('measurements missing')
+if len(outlines)<70 or '13 passed' not in result.stdout:raise RuntimeError('measurements missing')
