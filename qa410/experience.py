@@ -72,43 +72,6 @@ def inspect_shell(label):
         if not h or owner(h)!=procid: return ('not found',False)
         return (rect(h),visible(h))
     log(f'{label} (x,y,w,h; visible): top={info(top)} dock={info(dock)} overlay={info(overlay)}')
-def local_animation_probe(h):
-    # Per-window only. Sample an interior patch of our artificial launcher.
-    # Some DComp/VM combinations do not expose pixels to GDI. Report as inconclusive.
-    import zlib
-    if not visible(h) or owner(h)!=procid:return
-    G=C.windll.gdi32
-    U.GetDC.restype=G.CreateCompatibleDC.restype=G.CreateCompatibleBitmap.restype=G.SelectObject.restype=W.HANDLE
-    dc=W.HANDLE(U.GetDC(W.HWND(h)))
-    if not dc: return
-    dst=W.HANDLE(G.CreateCompatibleDC(dc)); w=320; ht=144
-    bmp=W.HANDLE(G.CreateCompatibleBitmap(dc,w,ht))
-    prior=W.HANDLE(G.SelectObject(dst,bmp))
-    buf=C.create_string_buffer(w*ht*4)
-    def probe():
-        if not visible(h) or owner(h)!=procid:return None
-        if not G.BitBlt(dst,0,0,w,ht,dc,170,182,0x00CC0020):return None
-        n=G.GetBitmapBits(bmp,len(buf),buf)
-        if n<1:return None
-        return zlib.crc32(buf.raw[:n])
-    try:
-        for k in (0x22,0x21,0x22,0x21):
-            time.sleep(.35)
-            pre=[probe() for _ in range(3)]
-            rows=[]; t=clock()
-            key(k)
-            while clock()-t<1.15:
-                crc=probe()
-                rows.append((round((clock()-t)*1000),crc))
-                time.sleep(.015)
-            delta=[tm for (tm,cur),prev in zip(rows,[pre[-1]]+[c for _,c in rows]) if cur!=prev]
-            if None in pre or any(c is None for _,c in rows) or len(set(pre))!=1 or not delta:
-                log('DComp patch unavailable or unstable, no inference about presentation')
-            else:
-                log(f'Patch approx: samples={len(rows)}, changes={len(delta)}, first/last observed change ms={delta[0]}/{delta[-1]}, final differs={rows[-1][1]!=pre[-1]}')
-    finally:
-        G.SelectObject(dst,prior); G.DeleteObject(bmp); G.DeleteDC(dst); U.ReleaseDC(W.HWND(h),dc)
-
 work=Path(os.environ['GITHUB_WORKSPACE'])
 data=Path(os.environ['LOCALAPPDATA'])/'DeskPad'
 dest=work/'OfficialQA'
@@ -119,7 +82,20 @@ url='https://github.com/LukeNcCode/DeskPad/releases/download/v4.10.0/DeskPad-Set
 with urllib.request.urlopen(url,timeout=80) as res: installer.write_bytes(res.read())
 if hashlib.sha256(installer.read_bytes()).hexdigest()!='7c00ec5489c3ed153f78fea3c7ed8abb532f81c627b835e8b9785a48a6cfe7b4': raise RuntimeError('release mismatch')
 data.mkdir()
-cfg=dict(hide_native_taskbar=False,win_key_launchpad=False,clipboard_enabled=False,auto_update_enabled=False,spotlight_hotkey_enabled=False,top_bar_enabled=True,top_bar_show_perf_monitor=True,auto_hide=False,enabled=True)
+
+class AppBar(C.Structure):
+    _fields_=[('size',W.DWORD),('hwnd',W.HWND),('msg',W.UINT),('edge',W.UINT),('rect',W.RECT),('lparam',C.c_ssize_t)]
+def taskbar(label):
+    tb=window('Shell_TrayWnd')
+    area=W.RECT()
+    U.SystemParametersInfoW(0x0030,0,C.byref(area),0)
+    ab=AppBar();ab.size=C.sizeof(ab)
+    auto=bool(C.windll.shell32.SHAppBarMessage(4,C.byref(ab))&1)
+    info=(visible(tb),auto,rect(tb),(area.left,area.top,area.right,area.bottom))
+    log(f'Native taskbar {label} (visible, autohide, rect, work area): {info}')
+    return info
+before=taskbar('before install')
+cfg=dict(hide_native_taskbar=True,win_key_launchpad=False,clipboard_enabled=False,auto_update_enabled=False,spotlight_hotkey_enabled=False,top_bar_enabled=True,top_bar_show_perf_monitor=True,auto_hide=False,enabled=True)
 (data/'dock_config.json').write_text(json.dumps(cfg),encoding='utf-8')
 desktop=C.create_unicode_buffer(1024)
 if C.windll.shell32.SHGetFolderPathW(None,16,None,0,desktop)!=0: raise RuntimeError('desktop unavailable')
@@ -141,45 +117,72 @@ try:
     time.sleep(4)
     if visible(overlay):key(27);wait(lambda:not visible(overlay))
     inspect_shell('Settled before')
-    sample('Hidden baseline',6)
-    sample('Idle control before stress',25)
-    shows=[];hides=[];events=[];ping=[];opens=[]
-    for i in range(60):
-        start=clock()
-        runapp('--show')
-        wait(lambda:visible(overlay))
-        shows.append(1000*(clock()-start))
-        time.sleep(.48)
-        if i in (0,29,59):inspect_shell('Open '+str(i+1))
-        if i==0:
-            sample('Visible idle',3)
-            try:local_animation_probe(overlay)
-            except Exception as err:log('Patch unavailable: '+type(err).__name__)
+    taskbar('running')
+
+    def group(label,kind,cycles=16):
         a=snapshot()
-        sequence=[0x22]*4+[0x21]*4
-        if i%2:chars('FlowQA')
-        for k in sequence:
-            events.append(key(k))
-            time.sleep(.095 if i%3 else .32)
-            ping.append(send(overlay,0,0))
-        if i%2:key(27)
-        time.sleep(.38)
+        marks=[];opening=[];input_times=[];pings=[];closing=[]
+        for i in range(cycles):
+            if visible(overlay): raise RuntimeError('not closed before next sequence')
+            start=clock()
+            if kind=='CLI':runapp('--show')
+            else:send(host,0x8002,0)
+            wait(lambda:visible(overlay),4,.01)
+            opening.append(1000*(clock()-start))
+            time.sleep(.40)
+            if label=='warmup' and i==0: inspect_shell('During launch');taskbar('during launch')
+            if kind=='scroll':
+                for code in (0x22,0x22,0x22,0x21,0x21,0x21):
+                    input_times.append(key(code));time.sleep(.095);pings.append(send(overlay,0,0))
+            if kind=='type':
+                input_times.extend(chars('FlowQA'))
+                time.sleep(.27)
+                pings.append(send(overlay,0,0))
+                key(27)
+            if kind=='system':
+                input_times.extend(chars('a'))
+                time.sleep(.12);key(0x23);time.sleep(.08);pings.append(send(overlay,0,0));key(27)
+            time.sleep(.15)
+            start=clock();key(27)
+            wait(lambda:not visible(overlay),4,.01)
+            closing.append(1000*(clock()-start));time.sleep(.39)
+            if i%4==3:marks.append(snapshot()[4])
+        time.sleep(2)
         b=snapshot()
-        opens.append(round(100*(b[1]-a[1])/(b[0]-a[0])/os.cpu_count(),2))
-        start=clock();key(27)
-        wait(lambda:not visible(overlay))
-        hides.append(1000*(clock()-start))
-        time.sleep(.6)
-        if i in (0,2,5,8,11,17,23,29,35,41,47,53,59):sample('After close '+str(i+1),2)
-    log('Open via CLI until WS_VISIBLE (ms, includes launcher): '+str(stats(shows)))
-    log('Esc to hidden (ms): '+str(stats(hides)))
-    log('Direct PageUp/Down app handler (ms, excludes animation): '+str(stats(events)))
-    log('Mid-transition UI thread WM_NULL round trip (ms): '+str(stats(ping)))
-    log('CPU across page sequences, normalized %: '+str(stats(opens)))
-    inspect_shell('Settled after')
-    sample('Post-run idle',15)
-    sample('Extended idle',45)
-    inspect_shell('After cooldown')
+        pct=100*(b[1]-a[1])/(b[0]-a[0])/os.cpu_count()
+        log(f'Phase {label} mode={kind} iterations={cycles} time_s={b[0]-a[0]:.1f} CPU={pct:.2f}% handles={a[4]} -> {marks} -> {b[4]} delta={b[4]-a[4]} private_MiB={a[3]}->{b[3]} GDI_USER={b[5:]}')
+        log(f'Latency {label} ms opening={stats(opening)} hiding={stats(closing)}')
+        if input_times: log(f'Event {label} ms handler={stats(input_times)} ping={stats(pings)}')
+    sample('Hidden baseline',6)
+    group('warmup','IPC',4)
+    sample('Idle A',25)
+    group('No input A','IPC')
+    group('No input external','CLI')
+    group('Page transitions','scroll')
+    group('Exact typing','type')
+    group('Catalog End','system')
+    group('No input B','IPC')
+    sample('Idle B',25)
+    inspect_shell('After workload')
+    taskbar('after workload')
+    # Open a search window on the disposable runner. Never activate a result.
+    popup=window('DeskPad_Spotlight_Bar_v1')
+    if not visible(popup):
+        send(host,0x8008,0)
+        time.sleep(.8)
+        popup=window('DeskPad_Spotlight_Bar_v1')
+        if visible(popup) and owner(popup)==procid:
+            empty=rect(popup)
+            for ch in 'FlowQA':send(popup,0x102,ord(ch),1)
+            time.sleep(.7)
+            results=rect(popup)
+            log(f'Spotlight VM empty={empty} results={results} visible={visible(popup)}')
+            if visible(popup):send(host,0x8008,0)
+            time.sleep(.45)
+            log(f'Spotlight after close visible={visible(popup)}')
+        else:log('Spotlight not visible; no data for IPC window')
+    inspect_shell('After Spotlight')
+    sample('End sample',6)
     logfile=(data/'Logs'/'deskpad.log').read_text(encoding='utf-8',errors='replace')
     if 'v4.10.0 starting' not in logfile:raise RuntimeError('wrong version')
     crash=data/'Logs'/'crash.log'
@@ -187,3 +190,9 @@ try:
 finally:
     if window(ipc)==host and owner(host)==procid:runapp('--quit')
     K.CloseHandle(hp)
+
+wait(lambda:window(ipc)!=host,12)
+for i in (1,3,8):
+    time.sleep(i)
+    after=taskbar('after quit +'+str(i)+'s wait')
+log(f'Native taskbar visibility and auto-hide match={before[:2]==after[:2]} workarea_match={before[3]==after[3]}')
