@@ -1,0 +1,32 @@
+name: DeskPad 4.10.0 user flows
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/deskpad-410-usage.yml
+      - 'qa410/**'
+permissions: {}
+jobs:
+  usage:
+    if: github.event.repository.visibility == 'public' && github.repository == 'Han12342/deskpad-qa'
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [official, layout]
+    runs-on: windows-2025
+    timeout-minutes: 16
+    steps:
+      - name: Get just this QA revision without credentials
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init -q .
+          git fetch -q --depth 1 https://github.com/Han12342/deskpad-qa.git $env:GITHUB_SHA
+          git checkout -q --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong QA revision' }
+      - name: Exercise official installer on synthetic desktop
+        if: matrix.mode == 'official' && runner.environment == 'github-hosted'
+        run: python -u qa410/experience.py
+      - name: Layout, focus and frame probes on pinned v4.10.0
+        if: matrix.mode == 'layout' && runner.environment == 'github-hosted' && hashFiles('qa410/layout.py') != ''
+        run: python -u qa410/layout.py
