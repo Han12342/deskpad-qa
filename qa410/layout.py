@@ -70,6 +70,9 @@ use super::*;
         let l=b.compute_layout();
         println!("QA top {width}px/{dpi}dpi pins={n} long={long} flags={extras} app_end={:.1} tray_start={:.1} gap={:.1} perf={} overlap={}",l.app_name.right,l.tray_btn.left,l.tray_btn.left-l.app_name.right,l.perf_btn.is_some(),l.tray_btn.left<l.app_name.right);
         if width==2560 {assert!(l.tray_btn.left>l.app_name.right);}
+        b.active_app_label="Visual Studio Code".into();
+        let l=b.compute_layout();
+        println!("QA top_vscode {width}px/{dpi}dpi pins={n} flags={extras} gap={:.1} overlap={}",l.tray_btn.left-l.app_name.right,l.tray_btn.left<l.app_name.right);
     }
 }
 }
@@ -136,9 +139,40 @@ use super::*;
     for i in 0..7{b.toggle_tray_pin_at(i)}
     println!("QA tray pin count in UI={} includes_seventh={}",b.tray_pinned_keys.len(),b.tray_pinned_keys.contains(&"QA6".to_string()));
 }
+
+#[test] fn list_limits(){
+    let _sta=crate::win32_util::ComGuard::init_sta();
+    let gpu=SharedGpuContext::new().unwrap();
+    let bar=StatusFlyout::create(&gpu,HWND::default(),96.,Default::default()).unwrap();
+    let mut b=bar.inner.borrow_mut();
+    for n in [5usize,6,7,10]{
+        b.kind=FlyoutKind::Volume;
+        *b.pending_audio_devices.lock().unwrap()=Some((0..n).map(|i|AudioDeviceInfo{id:i.to_string(),name:format!("Monitor {i}"),is_default:i+1==n}).collect());
+        *b.pending_power_plans.lock().unwrap()=Some((0..n).map(|i|PowerPlanInfo{guid:windows::core::GUID::from_u128(i as u128+1),name:format!("Mode {i}"),active:i+1==n}).collect());
+        b.consume_async_data();
+        for audio in [true,false]{
+            b.kind=if audio {FlyoutKind::Volume}else{FlyoutKind::Battery};
+            let (w,h)=b.compute_panel_size_dip();b.panel_w_dip=w;b.panel_h_dip=h;
+            let p=b.panel_rect_dip();
+            let reachable:Vec<_>=(0..n).filter(|&i|{
+                let expected=if audio{FlyoutHit::AudioDevice(i)}else{FlyoutHit::PowerPlan(i)};
+                b.hit_test(p.left+64.,p.top+142.+i as f32*36.)==Some(expected)
+            }).collect();
+            let active=if audio {b.audio_devices.iter().position(|d|d.is_default)}else{b.power_plans.iter().position(|d|d.active)}.unwrap();
+            println!("QA flyout {} received={n} active1={} reachable={} active_reachable={}",if audio{"audio"}else{"battery"},active+1,reachable.len(),reachable.contains(&active));
+            if n==5{assert_eq!(reachable.len(),n);}
+        }
+        b.kind=FlyoutKind::Settings;b.settings_tab=SettingsTab::System;
+        b.settings_cfg.game_fullscreen_blacklist=(0..n).map(|i|format!("demo{i}.exe")).collect();
+        let(w,h)=b.compute_panel_size_dip();b.panel_w_dip=w;b.panel_h_dip=h;
+        let max=b.settings_max_scroll();b.settings_scroll_y=max;
+        let chips=b.settings_game_chip_rects(b.panel_rect_dip());
+        println!("QA games stored={n} chips={} max_scroll={max} last_can_remove={} still_blacklisted={}",chips.len(),chips.iter().any(|v|v.1==n-1),b.settings_cfg.is_game_blacklisted(&format!("demo{}.exe",n-1)));
+    }
+}
+
 }
 ''')
-
 append('launchpad',r'''
 #[cfg(test)]
 mod flow410{
@@ -232,9 +266,127 @@ use super::*;
         println!("QA springs entries={n} visible={} half_frame={crossed} within_1dip_frame={settled} tick_us_p50={} p95={} max={} (unoptimized, excludes draw)",l.per_page,elapsed[49],elapsed[94],elapsed[99]);
     }
 }
+
+#[test] fn jump_and_reflow(){
+    let _sta=crate::win32_util::ComGuard::init_sta();
+    let app=LaunchpadApp::create_for_test(crate::profile_qa(),true).unwrap();
+    let mut a=app.inner.borrow_mut();
+    let l=a.compute_layout(); let per=l.per_page;let n=per*6;
+    a.items=(0..n).map(|i|{
+        let mut t=crate::qa_app(&format!("JumpCase{i:04}"));
+        t.in_main_grid=false;t
+    }).collect();
+    a.main_grid_count=0;
+    a.query="JumpCase".into();
+    let w=a.renderer.width_dip();
+    for warm in [false,true]{
+        a.state=VisibilityState::Hidden;
+        a.rebuild_filter(); assert_eq!(a.filtered_indices.len(),n);
+        if warm{for p in 0..6{a.current_page=p;a.ensure_visible_icons_loaded();}a.current_page=0;}
+        a.snap_visual_slots();
+        a.on_key_down(VK_END);
+        assert_eq!(a.current_page,5);
+        let ready=a.items.iter().filter(|it|a.renderer.get_icon(&it.id).is_some()).count();
+        a.state=VisibilityState::Open;
+        let mut gap=0;let mut max_blank=0;let mut all_blank=0;let mut settle=0;
+        for frame in 1..=80{
+            a.last_frame=Instant::now()-Duration::from_secs_f32(1./60.);
+            a.tick_animation();
+            let mut visible=0;let mut blank=0;
+            for &idx in &a.filtered_indices {
+                let id=&a.items[idx].id;let x=a.visuals[id].x.pos;
+                if x>0. && x<w {
+                    visible+=1;
+                    if a.renderer.get_icon(id).is_none(){blank+=1;}
+                }
+            }
+            if blank>0{gap+=1;max_blank=max_blank.max(blank);}
+            if visible>0 && visible==blank{all_blank+=1;}
+            let idx=a.filtered_indices[5*per];
+            let x=a.visuals[&a.items[idx].id].x.pos;
+            if settle==0 && (x-a.slot_center(&l,5*per,5.).0).abs()<1.{settle=frame;}
+        }
+        a.state=VisibilityState::Hidden;
+        println!("QA jump prewarm={warm} results={n} per_page={per} bitmaps_before={ready} frames_with_missing={gap} frames_all_missing={all_blank} max_blank={max_blank} within_1dip={settle} simulation=60Hz");
+        if warm{assert_eq!(gap,0)}
+    }
+    a.rebuild_filter();a.snap_visual_slots();
+    let id=a.items[a.filtered_indices[n-1]].id.clone();
+    a.query=id.clone();a.rebuild_filter();
+    let initial=a.visuals[&id].x.pos;
+    let mut first_draw=0;let mut first_center=0;let mut settled=0;
+    a.state=VisibilityState::Open;
+    for frame in 1..=80 {
+        a.last_frame=Instant::now()-Duration::from_secs_f32(1./60.);
+        a.tick_animation();
+        let x=a.visuals[&id].x.pos;
+        if x-l.cell_w<=w+40. && first_draw==0{first_draw=frame;}
+        if x<=w && first_center==0{first_center=frame;}
+        if (x-a.slot_center(&l,0,0.).0).abs()<1. && settled==0{settled=frame;}
+    }
+    println!("QA single remaining={} viewport={w:.0} start_x={initial:.1} first_unculled_frame={first_draw} first_center={first_center} within_1dip={settled} simulation=60Hz",a.filtered_indices.len());
+    a.state=VisibilityState::Hidden;
+    a.evict_search_only_icons();
+    let empty=a.icon_cache.len();
+    let start=Instant::now();
+    while start.elapsed()<Duration::from_secs(6) && a.pending_search_icons.lock().unwrap().len()<n{
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pending=a.pending_search_icons.lock().unwrap().len();
+    a.consume_async_search_icons();a.evict_search_only_icons();
+    let gpu=a.items.iter().filter(|it|a.renderer.get_icon(&it.id).is_some()).count();
+    println!("QA real_worker after_hidden_evict={empty} delayed_queue={pending} retained_cpu={} retained_gpu={gpu} tracked={} limit=6s",a.icon_cache.len(),a.search_only_icon_ids.len());
+}
+#[test] fn wheel_keyboard_and_live_refresh(){
+    let _sta=crate::win32_util::ComGuard::init_sta();
+    let app=LaunchpadApp::create_for_test(crate::profile_qa(),true).unwrap();
+    let mut a=app.inner.borrow_mut();
+    let l=a.compute_layout();let per=l.per_page;
+    a.items=(0..per*8).map(|i|crate::qa_app(&format!("List {i:04}"))).collect();
+    a.main_grid_count=a.items.len();
+    for (times,delta,h) in [(1,-120,false),(4,-30,false),(1,-240,false),(2,-120,false),(1,120,true),(4,30,true)]{
+        a.rebuild_filter();assert_eq!(a.current_page,0);
+        for _ in 0..times {a.on_mouse_wheel(delta,h);}
+        println!("QA wheel horizontal={h} count={times} delta={delta} initial=1 final={}",a.current_page+1);
+    }
+    for n in [176usize,1000,1440,2000]{
+        a.filtered_indices=(0..n).collect();
+        let pages=a.total_pages(&l);
+        let viewport=a.renderer.width_dip();
+        let reachable:std::collections::HashSet<_>=(0..viewport as i32).filter_map(|x|a.hit_test_page_dot(x as f32,l.dots_y,&l)).collect();
+        println!("QA pagination {n} results width={viewport:.1} pages={pages} accessible_dots={} first={} last={}",reachable.len(),reachable.contains(&0),reachable.contains(&(pages-1)));
+    }
+    a.rebuild_filter();
+    let chars="甲𠮷乙🚀";
+    for code in chars.encode_utf16(){a.on_char(code as u32);}
+    println!("QA launchpad WM_CHAR typed={chars} received={} chars={}",a.query,a.query.chars().count());
+    a.query.clear();
+    let v=crate::app_vault::vault_user_dir();
+    let p=crate::app_vault::vault_public_dir();
+    assert!(v.to_string_lossy().contains("mock-profile"));
+    std::fs::create_dir_all(&v).unwrap();std::fs::create_dir_all(&p).unwrap();
+    let add=|path:&std::path::Path,name:&str,url:&str| std::fs::write(path.join(format!("{name}.url")),format!("[InternetShortcut]\r\nURL=https://example.invalid/{url}\r\n")).unwrap();
+    let n=per*3;
+    for i in 0..n{add(&v,&format!("RldTest{i:04}"),&i.to_string());}
+    add(&v,"TwoDifferentSites","site-a");
+    add(&p,"TwoDifferentSites","site-b");
+    a.reload_shortcuts();
+    let collisions=||crate::shortcuts::scan_desktop_shortcuts().into_iter().filter(|it|it.id=="twodifferentsites.url").count();
+    println!("QA catalog distinct_addresses=2 identically_named_files=2 discovered={}",collisions());
+    a.query="RldTest".into();a.rebuild_filter();
+    assert_eq!(a.filtered_indices.len(),n);
+    a.on_key_down(VK_END);
+    let before=(a.current_page+1,a.selected_idx,a.filtered_indices.len());
+    let sel=|a:&LaunchpadAppInner|a.selected_idx.map(|i|a.items[a.filtered_indices[i]].id.clone());
+    let old=sel(&a);
+    add(&v,"OtherUnrelatedSite","unrelated");
+    a.reload_shortcuts();
+    let after=(a.current_page+1,a.selected_idx,a.filtered_indices.len());
+    println!("QA refresh query={} (page,selected0,total) before={before:?} after={after:?} same_selected={} original_still_present={}",a.query,sel(&a)==old,a.filtered_indices.iter().any(|&i|Some(&a.items[i].id)==old.as_ref()));
+}
+
 }
 ''')
-
 append('spotlight',r'''
 #[cfg(test)]
 mod flow410{
@@ -249,14 +401,38 @@ use super::*;
     b.rebuild_entries();
     assert_eq!(b.entries.len(),8);
     let ht=b.desired_height_dip();
-    for (w,h,dpi) in [(2560,1600,144),(1920,1080,144),(1366,768,120),(1280,720,120),(1920,1080,192),(1280,720,144)]{
+    for (w,h,dpi) in [(2560,1600,144),(1920,1080,144),(1366,768,120),(1280,720,120),(1920,1080,192),(1280,720,144),(1280,720,192)]{
         let scale=dpi as f32/96.;
         let top=(h as f32*0.21) as i32;
         let end=top+(ht*scale).round() as i32;
         let width=(BAR_W_DIP*scale).round() as i32;
         println!("QA spotlight {w}x{h}/{dpi}dpi rows={} expected_h={ht} top_px={top} bottom_px={end} outside_px={} width_px={width}",b.entries.len(),(end-h).max(0));
+
+        b.win_h_dip=INPUT_H_DIP;
+        b.dpi=dpi as f32;
+        b.mon_rect=RECT{left:0,top:0,right:w,bottom:h};
+        b.win_left_px=(w-width)/2;
+        b.win_top_px=top;
+        b.sync_window_height();
+        let mut r=RECT::default();
+        unsafe{GetWindowRect(b.hwnd,&mut r).unwrap();}
+        println!("QA native_spotlight simulated={w}x{h}/{dpi}dpi actual_y={} actual_end={} bottom_overflow={} left={} right_overflow={}",r.top,r.bottom,(r.bottom-h).max(0),r.left,(r.right-w).max(0));
     }
 }
+
+#[test] fn input_units(){
+    let _sta=crate::win32_util::ComGuard::init_sta();
+    let gpu=SharedGpuContext::new().unwrap();
+    let bar=SpotlightBar::create(&gpu,HWND::default(),false).unwrap();
+    let hwnd=bar.inner.borrow().hwnd;
+    let text="甲𠮷乙🚀";
+    for u in text.encode_utf16(){unsafe{let _=spotlight_wnd_proc(hwnd,WM_CHAR,WPARAM(u as usize),LPARAM(1));}}
+    let mut b=bar.inner.borrow_mut();
+    let received=b.query.clone();
+    b.query.clear();b.cursor_char=0;b.insert_text_at_caret(text);
+    println!("QA spotlight WM_CHAR input={text} received={received} direct_text={}",b.query);
+}
+
 }
 ''')
 run('rustc','-V')
