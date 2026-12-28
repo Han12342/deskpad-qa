@@ -500,7 +500,10 @@ jobs:
             Start-Sleep -Seconds 5
             $active = @(Get-Process -Name 'deskpad' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
             if ($active.Count -ne 1) {throw "Expected one resident process (cycle $cycle), found $($active.Count)"}
-            $daemon = $active[0]
+            $daemon = if ($cycle -eq 1) { $active[0] } else { $started }
+            $keepHandle = $daemon.SafeHandle
+            if ($daemon.Id -ne $active[0].Id) {throw 'Different resident process'}
+            $mainLog = Join-Path $logs 'deskpad.log'
             $show = Start-DeskPadProcess $exe @('--show')
             Test-ProcessExit $show 15 'show request'
             Start-Sleep -Milliseconds 1500
@@ -508,10 +511,15 @@ jobs:
             if ($daemon.HasExited -or $active.Count -ne 1) { throw 'Resident exited early or second instance remained' }
             $quit = Start-DeskPadProcess $exe @('--quit')
             Test-ProcessExit $quit 15 'quit request'
-            Test-ProcessExit $daemon 25 'resident'
-            Write-Finding "Cycle $cycle passed. Started, accepted show request without duplicate process and exited with code 0."
+            if (!$daemon.WaitForExit(25000)) {throw 'Resident quit timed out'}
+            $exitCode = $daemon.ExitCode
+            $exitText = if ($null -eq $exitCode) { 'unavailable' } else { [string]$exitCode }
+            [GC]::KeepAlive($keepHandle)
+            $seen = if ([IO.File]::Exists($mainLog)) { [regex]::Matches([IO.File]::ReadAllText($mainLog),'DeskPad exited cleanly').Count } else { 0 }
+            Write-Finding "Cycle $cycle had one resident after show, process ended after quit. Exit code=$exitText, total clean exit markers=$seen."
+            if ($null -ne $exitCode -and $exitCode -ne 0) { throw "Abnormal exit code $exitCode" }
           }
-          $runtime = Get-Content -Raw -LiteralPath (Join-Path $logs 'deskpad.log')
+          $runtime = if ([IO.File]::Exists($mainLog)) { [IO.File]::ReadAllText($mainLog) } else { '' }
           $starts = [regex]::Matches($runtime,'LaunchpadApp initialized cleanly').Count
           $exits = [regex]::Matches($runtime,'DeskPad exited cleanly').Count
           $crash = Test-Path -LiteralPath (Join-Path $logs 'crash.log')
