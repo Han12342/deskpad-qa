@@ -64,6 +64,51 @@ def sample(name,seconds):
     a=snapshot();time.sleep(seconds);b=snapshot()
     log(f'{name}: CPU {100*(b[1]-a[1])/(b[0]-a[0])/os.cpu_count():.2f}% of {os.cpu_count()} vCPU, working/private MiB, handles, GDI, USER {b[2:]}')
     return b
+
+def inspect_shell(label):
+    top=window('DeskPad_TopMenuBar_v4')
+    dock=window('DeskPad_LiquidGlass_Dock_v3')
+    def info(h):
+        if not h or owner(h)!=procid: return ('not found',False)
+        return (rect(h),visible(h))
+    log(f'{label} (x,y,w,h; visible): top={info(top)} dock={info(dock)} overlay={info(overlay)}')
+def local_animation_probe(h):
+    # Per-window only. Sample an interior patch of our artificial launcher.
+    # Some DComp/VM combinations do not expose pixels to GDI. Report as inconclusive.
+    import zlib
+    if not visible(h) or owner(h)!=procid:return
+    G=C.windll.gdi32
+    U.GetDC.restype=G.CreateCompatibleDC.restype=G.CreateCompatibleBitmap.restype=G.SelectObject.restype=W.HANDLE
+    dc=W.HANDLE(U.GetDC(W.HWND(h)))
+    if not dc: return
+    dst=W.HANDLE(G.CreateCompatibleDC(dc)); w=320; ht=144
+    bmp=W.HANDLE(G.CreateCompatibleBitmap(dc,w,ht))
+    prior=W.HANDLE(G.SelectObject(dst,bmp))
+    buf=C.create_string_buffer(w*ht*4)
+    def probe():
+        if not visible(h) or owner(h)!=procid:return None
+        if not G.BitBlt(dst,0,0,w,ht,dc,170,182,0x00CC0020):return None
+        n=G.GetBitmapBits(bmp,len(buf),buf)
+        if n<1:return None
+        return zlib.crc32(buf.raw[:n])
+    try:
+        for k in (0x22,0x21,0x22,0x21):
+            time.sleep(.35)
+            pre=[probe() for _ in range(3)]
+            rows=[]; t=clock()
+            key(k)
+            while clock()-t<1.15:
+                crc=probe()
+                rows.append((round((clock()-t)*1000),crc))
+                time.sleep(.015)
+            delta=[tm for (tm,cur),prev in zip(rows,[pre[-1]]+[c for _,c in rows]) if cur!=prev]
+            if None in pre or any(c is None for _,c in rows) or len(set(pre))!=1 or not delta:
+                log('DComp patch unavailable or unstable, no inference about presentation')
+            else:
+                log(f'Patch approx: samples={len(rows)}, changes={len(delta)}, first/last observed change ms={delta[0]}/{delta[-1]}, final differs={rows[-1][1]!=pre[-1]}')
+    finally:
+        G.SelectObject(dst,prior); G.DeleteObject(bmp); G.DeleteDC(dst); U.ReleaseDC(W.HWND(h),dc)
+
 work=Path(os.environ['GITHUB_WORKSPACE'])
 data=Path(os.environ['LOCALAPPDATA'])/'DeskPad'
 dest=work/'OfficialQA'
@@ -92,22 +137,24 @@ hp=W.HANDLE(K.OpenProcess(0x0410,False,procid))
 if not hp: raise RuntimeError('app counters unavailable')
 try:
     overlay=wait(lambda:window('DeskPad_Launchpad_Overlay_v1'))
-    top=window('DeskPad_TopMenuBar_v4')
-    dock=window('DeskPad_LiquidGlass_Dock_v3')
     log('Official 4.10.0 file '+hashlib.sha256(exe.read_bytes()).hexdigest()[:16]+', synthetic desktop=176, display='+str((U.GetSystemMetrics(0),U.GetSystemMetrics(1)))+' dpi='+str(U.GetDpiForWindow(W.HWND(overlay))))
     time.sleep(4)
     if visible(overlay):key(27);wait(lambda:not visible(overlay))
-    log(f'Shell before: top={rect(top)} visible={visible(top)}, dock={rect(dock)} visible={visible(dock)}')
+    inspect_shell('Settled before')
     sample('Hidden baseline',6)
+    sample('Idle control before stress',25)
     shows=[];hides=[];events=[];ping=[];opens=[]
-    for i in range(12):
+    for i in range(60):
         start=clock()
         runapp('--show')
         wait(lambda:visible(overlay))
         shows.append(1000*(clock()-start))
         time.sleep(.48)
-        if i==0:log(f'Open: overlay {rect(overlay)}, top shown={visible(top)}, dock shown={visible(dock)}')
-        if i==0:sample('Visible idle',3)
+        if i in (0,29,59):inspect_shell('Open '+str(i+1))
+        if i==0:
+            sample('Visible idle',3)
+            try:local_animation_probe(overlay)
+            except Exception as err:log('Patch unavailable: '+type(err).__name__)
         a=snapshot()
         sequence=[0x22]*4+[0x21]*4
         if i%2:chars('FlowQA')
@@ -123,14 +170,16 @@ try:
         wait(lambda:not visible(overlay))
         hides.append(1000*(clock()-start))
         time.sleep(.6)
-        if i in (0,2,5,8,11):sample('After close '+str(i+1),2)
+        if i in (0,2,5,8,11,17,23,29,35,41,47,53,59):sample('After close '+str(i+1),2)
     log('Open via CLI until WS_VISIBLE (ms, includes launcher): '+str(stats(shows)))
     log('Esc to hidden (ms): '+str(stats(hides)))
     log('Direct PageUp/Down app handler (ms, excludes animation): '+str(stats(events)))
     log('Mid-transition UI thread WM_NULL round trip (ms): '+str(stats(ping)))
     log('CPU across page sequences, normalized %: '+str(stats(opens)))
-    log(f'Shell after: top={rect(top)} visible={visible(top)}, dock={rect(dock)} visible={visible(dock)}')
+    inspect_shell('Settled after')
     sample('Post-run idle',15)
+    sample('Extended idle',45)
+    inspect_shell('After cooldown')
     logfile=(data/'Logs'/'deskpad.log').read_text(encoding='utf-8',errors='replace')
     if 'v4.10.0 starting' not in logfile:raise RuntimeError('wrong version')
     crash=data/'Logs'/'crash.log'
