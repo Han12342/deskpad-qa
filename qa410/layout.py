@@ -18,7 +18,7 @@ vs=Path(os.environ['ProgramFiles(x86)'])/'Microsoft Visual Studio/Installer/vswh
 lib=sp.check_output([vs,'-latest','-products','*','-find',r'VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe'],text=True).splitlines()[0]
 (wd/'system.def').write_text('LIBRARY USER32.dll\nEXPORTS\n  SetWindowCompositionAttribute\n')
 run(lib,'/nologo','/machine:x64','/def:system.def','/out:system.lib')
-os.environ.update(RUSTFLAGS='-C link-arg='+str(wd/'system.lib'),CARGO_PROFILE_TEST_DEBUG='0',CARGO_INCREMENTAL='0',CARGO_TERM_COLOR='never')
+os.environ.update(RUSTFLAGS='-C link-arg='+str(wd/'system.lib'),CARGO_PROFILE_TEST_DEBUG='0',CARGO_PROFILE_TEST_OPT_LEVEL='2',CARGO_INCREMENTAL='0',CARGO_TERM_COLOR='never')
 def append(mod,body):
     with (Path('crates/deskpad/src')/(mod+'.rs')).open('a',encoding='utf-8') as f:f.write('\n'+body+'\n')
 append('main',r'''
@@ -265,7 +265,7 @@ use super::*;
         }
         a.state=VisibilityState::Hidden;
         elapsed.sort_unstable();
-        println!("QA springs entries={n} visible={} half_frame={crossed} within_1dip_frame={settled} tick_us_p50={} p95={} max={} (unoptimized, excludes draw)",l.per_page,elapsed[49],elapsed[94],elapsed[99]);
+        println!("QA springs entries={n} visible={} half_frame={crossed} within_1dip_frame={settled} tick_us_p50={} p95={} max={} (optimized test, excludes draw)",l.per_page,elapsed[49],elapsed[94],elapsed[99]);
     }
 }
 
@@ -387,6 +387,93 @@ use super::*;
     println!("QA refresh query={} (page,selected0,total) before={before:?} after={after:?} same_selected={} original_still_present={}",a.query,sel(&a)==old,a.filtered_indices.iter().any(|&i|Some(&a.items[i].id)==old.as_ref()));
 }
 
+
+#[test] fn windows_paging_frames(){
+    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW,DispatchMessageW,MSG,PM_REMOVE,MsgWaitForMultipleObjectsEx,QS_ALLINPUT,MWMO_INPUTAVAILABLE};
+    let _sta=crate::win32_util::ComGuard::init_sta();
+    let mut app=LaunchpadApp::create_for_test(crate::profile_qa(),true).unwrap();
+    unsafe{let _=KillTimer(app.ipc_hwnd,STARTUP_WARMUP_TIMER_ID);}
+    let pump=|hwnd:HWND|{
+        let mut msg=MSG::default();
+        unsafe{
+            if PeekMessageW(&mut msg,hwnd,0,0,PM_REMOVE).as_bool(){
+                let _=DispatchMessageW(&msg);
+            }else{
+                let _=MsgWaitForMultipleObjectsEx(None,4,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            }
+        }
+    };
+    {
+        let mut a=app.inner.borrow_mut();a.dirty_shortcuts=false;
+        a.items=(0..176).map(|i|crate::qa_app(&format!("Speed {i:04}"))).collect();
+        a.main_grid_count=a.items.len();
+        let fallback=icon_loader::make_fallback_icon(64);
+        let ids:Vec<_>=a.items.iter().map(|it|it.id.clone()).collect();
+        for id in &ids{let _=a.renderer.ensure_icon(id,&fallback);}
+    }
+    app.open();
+    let t=Instant::now();
+    while t.elapsed()<Duration::from_millis(630){pump(app.overlay_hwnd);}
+    if app.inner.borrow().state!=VisibilityState::Open{
+        println!("QA cadence overlay not retained on this runner, no frame statistics");return;
+    }
+    for n in [176usize,1200]{
+        {
+            let mut a=app.inner.borrow_mut();a.pause_anim_timer();a.visuals.clear();
+            a.items=(0..n).map(|i|crate::qa_app(&format!("Speed {i:04}"))).collect();
+            a.main_grid_count=n;
+            let ids:Vec<_>=a.items.iter().map(|it|it.id.clone()).collect();
+            let px=icon_loader::make_fallback_icon(64);
+            for id in &ids{let _=a.renderer.ensure_icon(id,&px);}
+            a.rebuild_filter();a.snap_visual_slots();a.render_frame();
+        }
+        let t=Instant::now();
+        while t.elapsed()<Duration::from_millis(200){pump(app.overlay_hwnd);}
+        let mut intervals:Vec<f64>=vec![];
+        let mut half:Vec<f64>=vec![];
+        let mut near:Vec<f64>=vec![];
+        let mut handler:Vec<f64>=vec![];
+        let mut lost=0;
+
+        for pass in 0..8{
+            let now=Instant::now();
+            let (idx,tx,w,mut prev)={
+                let mut a=app.inner.borrow_mut();
+                a.on_key_down(if pass%2==0{VK_NEXT}else{VK_PRIOR});
+                handler.push(now.elapsed().as_secs_f64()*1000.);
+                let l=a.compute_layout();
+                let pos=l.per_page*a.current_page;
+                let idx=a.filtered_indices[pos];
+                let dest=a.slot_center(&l,pos,a.current_page as f32).0;
+                (idx,dest,a.renderer.width_dip(),a.last_render)
+            };
+            let mut halfway=false;let mut settled=false;
+            while now.elapsed()<Duration::from_millis(1300){
+                pump(app.overlay_hwnd);
+                let a=app.inner.borrow();
+                if a.state!=VisibilityState::Open || a.filtered_indices.len()!=n{lost+=1;break;}
+                if a.last_render!=prev{
+                    let dt=a.last_render.duration_since(prev).as_secs_f64()*1000.;
+                    prev=a.last_render;intervals.push(dt);
+                    let dist=(a.visuals[&a.items[idx].id].x.pos-tx).abs();
+                    let since=prev.saturating_duration_since(now).as_secs_f64()*1000.;
+                    if !halfway && dist<w*0.5{half.push(since);halfway=true;}
+                    if !settled && dist<1.{near.push(since);settled=true;}
+                }
+                if !a.anim_timer_running && settled {break;}
+            }
+        }
+        let fmt=|t:&mut Vec<f64>|->String{
+            if t.is_empty(){return "no_data".into();}
+            t.sort_by(|x,y|x.total_cmp(y));let n=t.len();
+            format!("n={n},med={:.2},p95={:.2},max={:.2}",(t[n/2]+t[(n-1)/2])/2.,t[(n-1)*95/100],t[n-1])
+        };
+        let over33=intervals.iter().filter(|t|**t>33.34).count();
+        let over50=intervals.iter().filter(|t|**t>50.).count();
+        println!("QA cadence entries={n} event_ms=[{}] rendered_half_ms=[{}] rendered_within1_ms=[{}] app_render_start_gap_ms=[{}] over33={over33} over50={over50} lost={lost}",fmt(&mut handler),fmt(&mut half),fmt(&mut near),fmt(&mut intervals));
+    }
+    app.inner.borrow_mut().finish_close();
+}
 }
 ''')
 append('spotlight',r'''
@@ -448,4 +535,4 @@ with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
     f.write('Success means the probes ran. Negative gaps, clipped items and counts give the observed behavior.\n\n')
     f.writelines('- '+line+'\n' for line in outlines)
 if result.returncode:sys.exit(result.returncode)
-if len(outlines)<70 or '11 passed' not in result.stdout:raise RuntimeError('measurements missing')
+if len(outlines)<70 or '12 passed' not in result.stdout:raise RuntimeError('measurements missing')
